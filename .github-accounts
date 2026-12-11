@@ -1,4 +1,4 @@
-# Written by tools/generate_authors_online.salam. Commit it.
+# Written by tools/generate_authors.salam. Commit it.
 #
 # <address>  <account id>   the account that made those commits
 # @name  <account id>  <name>  the name that account shows on GitHub

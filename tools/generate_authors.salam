@@ -22,8 +22,8 @@
  * stops the asking, keeps what was learned, and the next run continues.
  *
  * Usage:
- *   salam exec generate_authors_online.salam --repo=.
- *   salam exec generate_authors_online.salam --repo=. --offline -o AUTHORS
+ *   salam exec generate_authors.salam --repo=.
+ *   salam exec generate_authors.salam --repo=. --offline -o AUTHORS
  *
  * Options:
  *   --repo PATH        Repository to read; repeatable.
@@ -53,9 +53,10 @@ import str
 /* The cache: address to account id, and account id to the name GitHub shows. */
 const IDENTITY_FILE := ".github-accounts"
 
-/* An address in the history, and the commits it carries. */
+/* An address in the history: how many commits, and the name they carry. */
 struct Address:
     pub email: str = ""
+    pub name: str = ""
     pub commits: int = 0
 end
 
@@ -96,11 +97,6 @@ struct Author:
 end
 
 /* One address in the history, and what it is called. */
-struct AddressRow:
-    pub email: str = ""
-    pub name: str = ""
-    pub commits: int = 0
-end
 
 /* The cache, loaded and ready to answer. */
 struct Accounts:
@@ -140,300 +136,338 @@ struct Accounts:
     end
 end
 
+struct History:
+    pub per_address: HashMap<str, int> = HashMap {} as HashMap<str, int>
+    pub address_order: Vector<str> = Vector {} as Vector<str>
+    pub names_per_address: HashMap<str, HashMap<str, int>> = HashMap {} as HashMap<str, HashMap<str, int>>
+    pub names_of_account: HashMap<str, HashMap<str, str>> = HashMap {} as HashMap<str, HashMap<str, str>>
+    /* Accounts that turned out to be more than one person. */
+    pub shared_accounts: HashMap<str, bool> = HashMap {} as HashMap<str, bool>
+
+    pub func Free():
+        each _, per_name in this.names_per_address:
+            per_name.Free()
+        end
+        each _, seen in this.names_of_account:
+            seen.Free()
+        end
+        this.names_per_address.Free()
+        this.names_of_account.Free()
+        this.shared_accounts.Free()
+        this.per_address.Free()
+        this.address_order.Free()
+    end
+end
+
+struct KeyList:
+    pub counts: HashMap<str, int> = HashMap {} as HashMap<str, int>
+    pub order: Vector<str> = Vector {} as Vector<str>
+    pub names: NameCounts = NameCounts {}
+
+    pub func Free():
+        this.counts.Free()
+        this.order.Free()
+        this.names.Free()
+    end
+end
+
+/* What the command line asked for. */
+struct Options:
+    pub repositories: Vector<str> = Vector {} as Vector<str>
+    pub repos_dir: str = ""
+    pub output: str = "AUTHORS"
+    pub identities: str = ""
+    pub refresh: bool = false
+    pub offline: bool = false
+    pub include_bots: bool = false
+    pub addresses_to: str = ""
+    pub list_typos: bool = false
+end
+
+/*
+ * The run, in the order the steps happen. Each step is a named function; this
+ * body is meant to read as an outline.
+ */
 func main:
     try:
-        repositories := Vector {} as Vector<str>
-        mut repos_dir := ""
-        mut output := "AUTHORS"
-        mut identities := ""
-        mut refresh := false
-        mut offline := false
-        mut include_bots := false
-        mut write_addresses_to := ""
-        mut list_typos := false
-        mut status := 0
+        options := parse_options()
+        repositories := resolve_repositories(options)
+        cache_path := cache_path_for(options, repositories)
 
-        args := os.Args()
-        mut i := 1
-        until i < args.Len():
-            arg := args.Get(i)
-            mut next_arg := ""
-            if i + 1 < args.Len():
-                next_arg = args.Get(i + 1)
-            end
-
-            if arg == "--repo" and next_arg != "":
-                repositories.Push(next_arg)
-                i++
-            else str.StartsWith(arg, "--repo="):
-                repositories.Push(cut(arg, 7))
-            else arg == "--repos-dir" and next_arg != "":
-                repos_dir = next_arg
-                i++
-            else str.StartsWith(arg, "--repos-dir="):
-                repos_dir = cut(arg, 12)
-            else (arg == "-o" or arg == "--output") and next_arg != "":
-                output = next_arg
-                i++
-            else str.StartsWith(arg, "--output="):
-                output = cut(arg, 9)
-            else arg == "--identities" and next_arg != "":
-                identities = next_arg
-                i++
-            else str.StartsWith(arg, "--identities="):
-                identities = cut(arg, 13)
-            else arg == "--refresh":
-                refresh = true
-            else arg == "--offline":
-                offline = true
-            else arg == "--include-bots":
-                include_bots = true
-            else (arg == "--addresses" or arg == "--audit") and next_arg != "":
-                write_addresses_to = next_arg
-                i++
-            else str.StartsWith(arg, "--addresses="):
-                write_addresses_to = cut(arg, 12)
-            else arg == "--typos":
-                list_typos = true
-            else:
-                status = unrecognized(arg)
-            end
-            i++
-        end
-        if status != 0:
-            ret status
-        end
-
-        if repos_dir != "":
-            found := find_repositories(repos_dir)
-            each repository in found:
-                repositories.Push(repository)
-            end
-            found.Free()
-        end
-        if repositories.Len() == 0:
-            repositories.Push(os.Cwd())
-        end
-
-        unique := Vector {} as Vector<str>
-        each path in repositories:
-            root := resolve_repository(path)
-            if not collections.Contains(unique, root):
-                unique.Push(root)
-            end
-        end
-        sort.Sort(unique)
-
-        mut cache_path := identities
-        if cache_path == "":
-            if unique.Len() > 0:
-                cache_path = unique.Get(0) + "/" + IDENTITY_FILE
-            else:
-                cache_path = IDENTITY_FILE
-            end
-        end
-
-        mut origin := ""
-        if unique.Len() > 0:
-            origin = origin_repository(unique.Get(0))
-        end
-
-        addresses := collect_addresses(unique)
+        addresses := collect_addresses(repositories)
         println "Addresses in history: " + str.FromInt(addresses.Len() as i64)
 
         mut accounts := load_cache(cache_path)
+        seed_noreply_ids(accounts, addresses)
+        ask_github(accounts, addresses, repositories, options)
+        fold_typos(accounts, addresses)
+        report_cache_state(accounts, cache_path)
+        write_reports(accounts, addresses, options)
 
-        /*
-         * An address of the form NNN+login@users.noreply.github.com carries its
-         * own account id. That is exact and it is free, so it is seeded before
-         * anything is asked: the network is then spent only on the addresses
-         * that cannot say on their own who they are.
-         */
-        each row in addresses:
-            id := github_id(row.email)
-            if id != "":
-                accounts.by_address.Put(row.email, id)
-            end
-        end
-
-        /*
-         * Ask GitHub only about what is missing. A refresh asks again about
-         * everything, which is what to do after a renames; otherwise the cache is
-         * the point of the tool and re-asking every run would waste the allowance
-         * and change the output for no reason.
-         */
-        mut asked := 0
-        if not offline:
-            if origin == "":
-                printerrln "Warning: no GitHub origin remote; cannot ask which account an address belongs to"
-            else:
-                each row in addresses:
-                    if not refresh and accounts.by_address.Has(row.email):
-                        continue
-                    end
-                    accounts.by_address.Remove(row.email)
-                    try:
-                        id := resolve_account(row.email, origin)
-                        if id != "":
-                            accounts.by_address.Put(row.email, id)
-                            asked++
-                        end
-                    catch error:
-                        /*
-                         * GitHub refused, which usually means the allowance is
-                         * spent. Stop asking, keep what was already learned and
-                         * write it to the cache, so the next run continues from
-                         * here instead of starting over. The row is still exact
-                         * about history; it just has no account yet.
-                         */
-                        printerrln "Warning: " + error.message
-                        printerrln "Warning: stopped asking GitHub; using the " + str.FromInt(
-                            accounts.by_address.Size() as i64
-                        ) + " identities known so far"
-                        break
-                    end
-                end
-                println "Asked GitHub: " + str.FromInt(asked as i64) + " address(es)"
-            end
-        end
-
-        // Ask for the profile name of every account we ended up with.
-        mut named := 0
-        if not offline and origin != "":
-            // Copy what needs a lookup before touching the map that holds it.
-            mut pending_names := Vector {} as Vector<str>
-            collect_pending(accounts, pending_names)
-            each account in pending_names:
-                try:
-                    name := resolve_profile_name(account)
-                    if name != "":
-                        accounts.names.Put(account, name)
-                        named++
-                    end
-                catch error:
-                    // Same as above: keep what we have instead of losing the run.
-                    printerrln "Warning: " + error.message
-                    printerrln "Warning: stopped reading profile names at " + str.FromInt(
-                        named as i64
-                    )
-                    break
-                end
-            end
-            pending_names.Free()
-            println "Profile names read: " + str.FromInt(named as i64)
-        end
-
-        /*
-         * Addresses differing from one the file knows by a single keystroke are
-         * given that address's account. This is where a typo is caught instead
-         * of becoming a person. It runs after the network pass so that unknown
-         * addresses are still asked about first: a real address is worth a
-         * lookup, and only what is left over is judged by spelling.
-         */
-        mut folded := 0
-        arows := read_address_rows(unique)
-        each row in arows:
-            if accounts.by_address.Has(row.email):
-                continue
-            end
-            owner := address_owner(row.email, row.name, accounts)
-            if owner != "":
-                accounts.by_address.Put(row.email, owner)
-                folded++
-            end
-        end
-        if folded > 0:
-            println "Addresses read as a typo of a known one: " + str.FromInt(folded as i64)
-        end
-
-        if accounts.bad_lines > 0:
-            printerrln "Warning: " + str.FromInt(
-                accounts.bad_lines as i64
-            ) + " unreadable line(s) in " + cache_path
-        end
-        println "Identities: " + cache_path + " (" + str.FromInt(
-            accounts.by_address.Size() as i64
-        ) + " addresses)"
-
-        /*
-         * Every address, and what it is. An address written with a typo is the
-         * same hand as the address it is one keystroke away from, so it is given
-         * that account instead of sitting on its own row. The rule is narrow and
-         * it is printed, never silent: a merge that happened by rule has to be
-         * visible in the run that did it.
-         */
-        if list_typos:
-            println ""
-            println "Addresses read as a typo of one in the identity file:"
-            report_typos(arows, accounts)
-        end
-        if write_addresses_to != "":
-            write_addresses(arows, accounts, write_addresses_to)
-        end
-        arows.Free()
-
-        authors := generate_authors(unique, include_bots, accounts)
-        write_authors(authors, output)
-        authors.Free()
-
+        authors := generate_authors(repositories, options.include_bots, accounts)
+        write_authors(authors, options.output)
         save_cache(cache_path, accounts)
+        authors.Free()
         accounts.Free()
         addresses.Free()
+        repositories.Free()
     catch error:
         printerrln "Error: " + error.message
         ret 1
     end
 end
 
-func collect_addresses(repositories: Vector<str>): Vector<Address> throw:
-    counts := HashMap {} as HashMap<str, int>
-    order := Vector {} as Vector<str>
-
-    each repository in repositories:
-        res := git(repository, ["log", "--all", "--no-merges", "--format=%ae"])
-        defer res.Free()
-        if not res.started or not res.status.exited or res.status.code != 0:
-            throw "Could not read " + repository + ": " + first_line(res.stderr)
-        end
-
-        lines := str.Split(res.stdout, "\n")
-        each line in lines:
-            email := str.Lower(str.Trim(line))
-            if email == "":
-                continue
-            end
-            if not counts.Has(email):
-                order.Push(str.Clone(email))
-            end
-            counts.Put(email, counts.GetOr(email, 0) + 1)
-        end
-        lines.Free()
-    end
-
-    addresses := Vector {} as Vector<Address>
-    each email in order:
-        addresses.Push(Address { email = str.Clone(email), commits = counts.GetOr(email, 0) })
-    end
-
+/*
+ * Read the command line. Every option takes a value either as "--opt VALUE" or
+ * as "--opt=VALUE"; the flags take none. An unknown argument is an error, not a
+ * silent no-op.
+ */
+func parse_options(): Options throw:
+    options := Options {}
+    args := os.Args()
     mut i := 1
-    until i < addresses.Len():
-        current := addresses.Get(i)
-        mut j := i
-        until j <= 0:
-            previous := addresses.Get(j - 1)
-            if previous.commits >= current.commits:
-                break
-            end
-            addresses.Set(j, previous)
-            j--
+    until i < args.Len():
+        arg := args.Get(i)
+        mut value := ""
+        if i + 1 < args.Len():
+            value = args.Get(i + 1)
         end
-        addresses.Set(j, current)
+
+        // --opt=VALUE
+        if str.StartsWith(arg, "--repo="):
+            options.repositories.Push(cut(arg, 7))
+        else str.StartsWith(arg, "--repos-dir="):
+            options.repos_dir = cut(arg, 12)
+        else str.StartsWith(arg, "--output="):
+            options.output = cut(arg, 9)
+        else str.StartsWith(arg, "--identities="):
+            options.identities = cut(arg, 13)
+        else str.StartsWith(arg, "--addresses="):
+            options.addresses_to = cut(arg, 12)
+        // --opt VALUE
+        else arg == "--repo" and value != "":
+            options.repositories.Push(value)
+            i++
+        else arg == "--repos-dir" and value != "":
+            options.repos_dir = value
+            i++
+        else (arg == "-o" or arg == "--output") and value != "":
+            options.output = value
+            i++
+        else arg == "--identities" and value != "":
+            options.identities = value
+            i++
+        else (arg == "--addresses" or arg == "--audit") and value != "":
+            options.addresses_to = value
+            i++
+        // flags
+        else arg == "--refresh":
+            options.refresh = true
+        else arg == "--offline":
+            options.offline = true
+        else arg == "--include-bots":
+            options.include_bots = true
+        else arg == "--typos":
+            options.list_typos = true
+        else:
+            throw "unrecognized argument: " + arg
+        end
         i++
     end
+    ret options
+end
 
-    order.Free()
-    counts.Free()
-    ret addresses
+/* The repositories to read, as absolute roots, sorted and without duplicates. */
+func resolve_repositories(options: Options): Vector<str> throw:
+    repositories := Vector {} as Vector<str>
+    each path in options.repositories:
+        repositories.Push(path)
+    end
+
+    if options.repos_dir != "":
+        found := find_repositories(options.repos_dir)
+        each repository in found:
+            repositories.Push(repository)
+        end
+        found.Free()
+        /*
+         * Falling back to the current directory here would report a project the
+         * user never asked about, and look like success. An empty search is an
+         * error.
+         */
+        if repositories.Len() == 0:
+            throw "No Git repositories found in " + options.repos_dir
+        end
+    end
+    if repositories.Len() == 0:
+        repositories.Push(os.Cwd())
+    end
+
+    roots := Vector {} as Vector<str>
+    each path in repositories:
+        root := try resolve_repository(path)
+        if not collections.Contains(roots, root):
+            roots.Push(root)
+        end
+    end
+    sort.Sort(roots)
+    repositories.Free()
+    ret roots
+end
+
+/* Where the cache lives: next to the first repository unless told otherwise. */
+func cache_path_for(options: Options, repositories: Vector<str>): str:
+    if options.identities != "":
+        ret options.identities
+    end
+    if repositories.Len() == 0:
+        ret IDENTITY_FILE
+    end
+    ret repositories.Get(0) + "/" + IDENTITY_FILE
+end
+
+/*
+ * NNN+login@users.noreply.github.com carries its own account id. That is exact
+ * and it is free, so it is read before anything is asked: the network is then
+ * spent only on addresses that cannot say on their own who they are.
+ */
+func seed_noreply_ids(accounts &: Accounts, addresses: Vector<Address>):
+    each row in addresses:
+        id := github_id(row.email)
+        if id != "":
+            accounts.by_address.Put(row.email, id)
+        end
+    end
+end
+
+/*
+ * Ask GitHub only about what is missing.
+ *
+ * A refresh asks again about everything, which is what to do after a rename;
+ * otherwise the cache is the point of the tool and re-asking every run would
+ * waste the allowance and change the output for no reason.
+ *
+ * A refusal usually means the allowance is spent. Asking stops, what was learned
+ * is kept and written to the cache, and the next run continues from here instead
+ * of starting over.
+ */
+func ask_github(
+    accounts &: Accounts, addresses: Vector<Address>, repositories: Vector<str>, options: Options
+):
+    if options.offline:
+        ret
+    end
+    if repositories.Len() == 0:
+        ret
+    end
+
+    origin := origin_repository(repositories.Get(0))
+    if origin == "":
+        printerrln "Warning: no GitHub origin remote; cannot ask which account an address belongs to"
+        ret
+    end
+
+    println "Asked GitHub: " + str.FromInt(ask_accounts(accounts, addresses, origin, options)) +
+        " address(es)"
+    println "Profile names read: " + str.FromInt(ask_names(accounts))
+end
+
+/* One search per address whose account is not known yet. */
+func ask_accounts(
+    accounts &: Accounts, addresses: Vector<Address>, origin: str, options: Options
+): int:
+    mut asked := 0
+    each row in addresses:
+        if not options.refresh and accounts.by_address.Has(row.email):
+            continue
+        end
+        accounts.by_address.Remove(row.email)
+        try:
+            id := resolve_account(row.email, origin)
+            if id != "":
+                accounts.by_address.Put(row.email, id)
+                asked++
+            end
+        catch error:
+            printerrln "Warning: " + error.message
+            printerrln "Warning: stopped asking GitHub; using the " +
+                str.FromInt(accounts.by_address.Size() as i64) + " identities known so far"
+            break
+        end
+    end
+    ret asked
+end
+
+/* One request per account, for the name its owner chose. */
+func ask_names(accounts &: Accounts): int:
+    mut named := 0
+    // Copy what needs a lookup before touching the map that holds it.
+    mut pending := Vector {} as Vector<str>
+    collect_pending(accounts, pending)
+    each account in pending:
+        try:
+            name := resolve_profile_name(account)
+            if name != "":
+                accounts.names.Put(account, name)
+                named++
+            end
+        catch error:
+            // Same as above: keep what we have instead of losing the run.
+            printerrln "Warning: " + error.message
+            printerrln "Warning: stopped reading profile names at " + str.FromInt(named as i64)
+            break
+        end
+    end
+    pending.Free()
+    ret named
+end
+
+/*
+ * An address one keystroke away from one the cache knows is that address with a
+ * typo, and gets its account. This runs after the network pass on purpose: a
+ * real address is worth a lookup, and only what is left over is judged by
+ * spelling.
+ */
+func fold_typos(accounts &: Accounts, addresses: Vector<Address>):
+    mut folded := 0
+    each row in addresses:
+        if accounts.by_address.Has(row.email):
+            continue
+        end
+        owner := address_owner(row.email, row.name, accounts)
+        if owner != "":
+            accounts.by_address.Put(row.email, owner)
+            folded++
+        end
+    end
+    if folded > 0:
+        println "Addresses read as a typo of a known one: " + str.FromInt(folded as i64)
+    end
+end
+
+/* Say what the cache contributed, loudly when some of it did not parse. */
+func report_cache_state(accounts: Accounts, cache_path: str):
+    if accounts.bad_lines > 0:
+        printerrln "Warning: " + str.FromInt(accounts.bad_lines as i64) +
+            " unreadable line(s) in " + cache_path
+    end
+    println "Identities: " + cache_path + " (" +
+        str.FromInt(accounts.by_address.Size() as i64) + " addresses)"
+end
+
+/* The optional reports: the address table, and the typos that were taken. */
+func write_reports(accounts: Accounts, addresses: Vector<Address>, options: Options) throw:
+    if not options.list_typos and options.addresses_to == "":
+        ret
+    end
+    if options.list_typos:
+        println ""
+        println "Addresses read as a typo of one in the identity file:"
+        report_typos(addresses, accounts)
+    end
+    if options.addresses_to != "":
+        try write_addresses(addresses, accounts, options.addresses_to)
+    end
 end
 
 /*
@@ -501,14 +535,12 @@ func save_cache(path: str, accounts: Accounts) throw:
     mut file := str.NewBuilder()
     defer str.BufFree(file)
 
-    str.BufAppend(file, "# Written by tools/generate_authors_online.salam. Commit it.\n")
+    str.BufAppend(file, "# Written by tools/generate_authors.salam. Commit it.\n")
     str.BufAppend(file, "#\n")
     str.BufAppend(file, "# <address>  <account id>   the account that made those commits\n")
     str.BufAppend(file, "# @name  <account id>  <name>  the name that account shows on GitHub\n")
     str.BufAppend(file, "#\n")
-    str.BufAppend(
-        file, "# A run with --offline reproduces the same AUTHORS from this file alone.\n\n"
-    )
+    str.BufAppend(file, "# A run with --offline reproduces the same AUTHORS from this file alone.\n\n")
 
     each address, account in accounts.by_address:
         str.BufAppend(file, address)
@@ -530,10 +562,7 @@ func save_cache(path: str, accounts: Accounts) throw:
         str.BufAppend(file, "\n")
     end
 
-    written := fs.WriteText(path, str.BufStr(file))
-    if written < 0:
-        throw "Could not write " + path
-    end
+    try write_atomic(path, str.BufStr(file))
     println "Cache: " + path
 end
 
@@ -622,9 +651,8 @@ func resolve_account(email: str, repository: str): str throw:
         ret ""
     end
 
-    url := "https://api.github.com/search/commits?per_page=1&q=" + url_encode(
-        "repo:" + repository + " author-email:" + email
-    )
+    url := "https://api.github.com/search/commits?per_page=1&q=" +
+        url_encode("repo:" + repository + " author-email:" + email)
 
     res := api_get(url)
     if res.status == 403 or res.status == 429:
@@ -656,8 +684,7 @@ end
 func resolve_profile_name(account: str): str throw:
     res := api_get("https://api.github.com/user/" + account)
     if res.status == 403 or res.status == 429:
-        throw "GitHub refused the profile lookup (" + token_state() + "): " +
-            github_message(res.body)
+        throw "GitHub refused the profile lookup (" + token_state() + "): " + github_message(res.body)
     end
     if res.status != 200:
         ret ""
@@ -674,7 +701,7 @@ end
 
 func api_get(url: str): http.Response:
     headers := HashMap {} as HashMap<str, str>
-    headers.Put("User-Agent", "generate_authors_online")
+    headers.Put("User-Agent", "generate_authors")
     headers.Put("Accept", "application/vnd.github+json")
     token := os.Env("GITHUB_TOKEN")
     if token != "":
@@ -786,25 +813,58 @@ func get_authors(repository: str): (Vector<str>, Vector<str>) throw:
 
     emails := Vector {} as Vector<str>
     names := Vector {} as Vector<str>
-    lines := str.Split(
-        res.stdout, "\n"
-    )
-
+    lines := str.Split(res.stdout, "\n")
     each line in lines:
-        tab := tab_index(line)
-        if tab < 0:
-            continue
-        end
-        email := str.Lower(str.Trim(cut_end(line, tab)))
-        name := str.Trim(cut(line, tab + 1))
-        if email != "" and name != "":
+        email := address_of_line(line)
+        if email != "":
             emails.Push(email)
-            names.Push(name)
+            names.Push(name_of_line(line))
         end
     end
     lines.Free()
     ret emails, names
 end
+
+/* The lowercased address in a "address<TAB>name" line, or "" when it has none. */
+func address_of_line(line: str): str:
+    tab := tab_index(line)
+    if tab < 0:
+        ret ""
+    end
+    ret str.Lower(str.Trim(cut_end(line, tab)))
+end
+
+/* The name in a "address<TAB>name" line. */
+func name_of_line(line: str): str:
+    ret str.Trim(cut(line, tab_index(line) + 1))
+end
+
+/*
+ * Group the commits into people.
+ *
+ * The key is the account id when the cache knows the address, and the address
+ * otherwise. The display name is the account's profile name when there is one,
+ * because that is the spelling its owner chose; otherwise the variant used most
+ * in the commits. Two people who share a name stay apart: different accounts
+ * give different keys, and an unmapped address never joins a mapped one.
+ */
+/*
+ * Group the commits into people.
+ *
+ * The key is the account id when the cache knows the address, and the address
+ * otherwise. The display name is the account's profile name when there is one,
+ * because that is the spelling its owner chose; otherwise the variant used most
+ * in the commits. Two people who share a name stay apart: different accounts
+ * give different keys, and an unmapped address never joins a mapped one.
+ */
+/*
+ * Everything the history says, before anyone is named.
+ *
+ * Counted per address, because whether two addresses are one person is only
+ * known once every name has been seen.
+ */
+
+/* The identity keys, in the order they first appear. */
 
 /*
  * Group the commits into people.
@@ -818,181 +878,13 @@ end
 func generate_authors(
     repositories: Vector<str>, include_bots: bool, accounts: Accounts
 ): Vector<Author>:
-    commit_counts := HashMap {} as HashMap<str, int>
-    name_counts := NameCounts {}
-    key_order := Vector {} as Vector<str>
+    mut history := read_history(repositories, accounts)
+    split_shared_accounts(history, accounts)
+    keys := count_by_identity(history, accounts)
 
-    /*
-     * Commit counts are kept per address first, because whether two addresses
-     * are one person is only known after every name has been seen: an account
-     * whose addresses do not agree on a name is not one person, and its
-     * addresses have to stay apart.
-     */
-    per_address := HashMap {} as HashMap<str, int>
-    address_order := Vector {} as Vector<str>
-    names_per_address := HashMap {} as HashMap<str, HashMap<str, int>>
-    names_of_account := HashMap {} as HashMap<str, HashMap<str, str>>
-
-    each repository in repositories:
-        println "Processing: " + repository
-        try:
-            emails, names := get_authors(repository)
-            repeat emails.Len() in i:
-                email := emails.Get(i)
-                name := names.Get(i)
-                if not per_address.Has(email):
-                    address_order.Push(str.Clone(email))
-                    per_address.Put(email, 0)
-                end
-                per_address.Put(email, per_address.GetOr(email, 0) + 1)
-
-                mut per_name := HashMap {} as HashMap<str, int>
-                if names_per_address.Has(email):
-                    per_name = names_per_address.Get(email)
-                end
-                per_name.Put(name, per_name.GetOr(name, 0) + 1)
-                names_per_address.Put(email, per_name)
-
-                account := accounts.Account(email)
-                if account != "":
-                    folded := name_key_of(name)
-                    mut seen := HashMap {} as HashMap<str, str>
-                    if names_of_account.Has(account):
-                        seen = names_of_account.Get(account)
-                    end
-                    seen.Put(folded, str.Clone(name))
-                    names_of_account.Put(account, seen)
-                end
-            end
-            emails.Free()
-            names.Free()
-        catch error:
-            printerrln "Warning: " + error.message
-        end
-    end
-
-    /*
-     * An account is one person -- unless it is provably not.
-     *
-     * `Dadmehr` and `Dadmehr Emami` are one account and one row: a man who
-     * signed two ways. But one account can also be two people, and this
-     * repository proves it: id 87372623 covers `Pedram Lotfi` (18 commits) and
-     * `Mohammad Lotfi Akbarabadi` (4), and id 137154723 covers `mohamadreza
-     * nasralezade` (9) and `TikRack` (1). GitHub hands one id to the local and
-     * the public half of a fork, and two people commit through it.
-     *
-     * An account splits when the names on its addresses share nothing: no
-     * spelling is a prefix, a suffix, or an abbreviation of the other. A rename
-     * or a fuller version of one name still merges; two unrelated names do not.
-     * That saves 22 commits from being credited to the wrong man.
-     */
-    unrelated := HashMap {} as HashMap<str, bool>
-    each account, _ in names_of_account:
-        names := Vector {} as Vector<str>
-        each email in address_order:
-            if accounts.Account(email) != account:
-                continue
-            end
-            if names_per_address.Has(email):
-                names.Push(most_used_name_in(names_per_address.Get(email)))
-            end
-        end
-        if names_unrelated(names):
-            unrelated.Put(str.Clone(account), true)
-        end
-        names.Free()
-    end
-
-    each email in address_order:
-        mut key := accounts.Key(email)
-        account := accounts.Account(email)
-        if account != "" and unrelated.Has(account) and names_per_address.Has(email):
-            /*
-             * Two people under one id: count each address under its own name,
-             * so neither is credited with the other's commits.
-             */
-            key = "github:" + account + ":" + name_key_of(
-                most_used_name_in(names_per_address.Get(email))
-            )
-        end
-        if not commit_counts.Has(key):
-            key_order.Push(str.Clone(key))
-        end
-        commit_counts.Put(key, commit_counts.GetOr(key, 0) + per_address.GetOr(email, 0))
-        if names_per_address.Has(email):
-            per_name := names_per_address.Get(email)
-            each name, count in per_name:
-                name_counts.AddCount(key, name, count)
-            end
-        end
-    end
-    unrelated.Free()
-
-    /*
-     * One row per person. The account key settles who is who wherever the cache
-     * knows the address. An address nobody could identify keeps its own key and
-     * joins a row only when the name is the same -- with the guard in can_merge:
-     * two identities that are both mapped to different accounts are two people
-     * and never join. The display name is the account's profile name when there
-     * is one, because that is the spelling its owner chose.
-     */
-    name_of := HashMap {} as HashMap<str, str>
-    each key in key_order:
-        display_name := display_of(key, accounts, name_counts)
-        if not include_bots and is_bot(display_name):
-            continue
-        end
-        name_of.Put(key, display_name)
-    end
-
-    owner := HashMap {} as HashMap<str, str>
-    merged := HashMap {} as HashMap<str, str>
-    mut authors := Vector {} as Vector<Author>
-
-    each key in key_order:
-        if not name_of.Has(key):
-            continue
-        end
-        display_name := name_of.Get(key)
-        folded := name_key_of(display_name)
-
-        if owner.Has(folded):
-            holder := owner.Get(folded)
-            /*
-             * A bot under one name is one row even when GitHub gave it more than
-             * one account id: it is a service writing under a fixed name, not a
-             * person who could have been two.
-             */
-            if can_merge(holder, key) or is_bot(display_name):
-                target := merged.GetOr(holder, holder)
-                replace_author(authors, target, commit_counts.GetOr(key, 0))
-                merged.Put(key, str.Clone(target))
-                continue
-            end
-        end
-
-        owner.Put(folded, str.Clone(key))
-        authors.Push(Author {
-            email = str.Clone(key), name = display_name, commits = commit_counts.GetOr(key, 0)
-        })
-    end
-
-    each _, seen in names_of_account:
-        seen.Free()
-    end
-    each _, per_name in names_per_address:
-        per_name.Free()
-    end
-    names_per_address.Free()
-    names_of_account.Free()
-    per_address.Free()
-    address_order.Free()
-    name_of.Free()
-    owner.Free()
-    merged.Free()
-    key_order.Free()
-    name_counts.Free()
-    commit_counts.Free()
+    authors := build_rows(keys, accounts, include_bots)
+    keys.Free()
+    history.Free()
 
     sort.StableSortBy(
         authors,
@@ -1004,6 +896,179 @@ func generate_authors(
         end
     )
     ret authors
+end
+
+/* Walk the repositories and record every commit. */
+func read_history(repositories: Vector<str>, accounts: Accounts): History:
+    mut history := History {}
+    each repository in repositories:
+        println "Processing: " + repository
+        try:
+            emails, names := get_authors(repository)
+            repeat emails.Len() in i:
+                add_commit(history, emails.Get(i), names.Get(i), accounts.Account(emails.Get(i)))
+            end
+            emails.Free()
+            names.Free()
+        catch error:
+            printerrln "Warning: " + error.message
+        end
+    end
+    ret history
+end
+
+/* Record one commit under its address, and under its account when known. */
+func add_commit(history &: History, email: str, name: str, account: str):
+    if not history.per_address.Has(email):
+        history.address_order.Push(str.Clone(email))
+        history.per_address.Put(email, 0)
+    end
+    history.per_address.Put(email, history.per_address.GetOr(email, 0) + 1)
+
+    mut per_name := HashMap {} as HashMap<str, int>
+    if history.names_per_address.Has(email):
+        per_name = history.names_per_address.Get(email)
+    end
+    per_name.Put(name, per_name.GetOr(name, 0) + 1)
+    history.names_per_address.Put(email, per_name)
+
+    if account != "":
+        folded := name_key_of(name)
+        mut seen := HashMap {} as HashMap<str, str>
+        if history.names_of_account.Has(account):
+            seen = history.names_of_account.Get(account)
+        end
+        seen.Put(folded, str.Clone(name))
+        history.names_of_account.Put(account, seen)
+    end
+end
+
+/*
+ * An account is one person -- unless it is provably not.
+ *
+ * `Dadmehr` and `Dadmehr Emami` are one account and one row: a man who signed
+ * two ways. But one account can also be two people, and this repository proves
+ * it: id 87372623 covers `Pedram Lotfi` (18 commits) and `Mohammad Lotfi
+ * Akbarabadi` (4), and id 137154723 covers `mohamadreza nasralezade` (9) and
+ * `TikRack` (1). GitHub hands one id to the local and the public half of a fork,
+ * and two people commit through it.
+ *
+ * An account splits when the names on its addresses share nothing: no spelling
+ * is a prefix, a suffix, or an abbreviation of the other. A rename or a fuller
+ * version of one name still merges; two unrelated names do not. That saves 22
+ * commits from being credited to the wrong man.
+ */
+func split_shared_accounts(history &: History, accounts: Accounts):
+    each account, _ in history.names_of_account:
+        names := Vector {} as Vector<str>
+        each email in history.address_order:
+            if accounts.Account(email) != account:
+                continue
+            end
+            if history.names_per_address.Has(email):
+                names.Push(most_used_name_in(history.names_per_address.Get(email)))
+            end
+        end
+        if names_unrelated(names):
+            history.shared_accounts.Put(str.Clone(account), true)
+        end
+        names.Free()
+    end
+end
+
+/*
+ * Give every address its identity key and add up the commits.
+ *
+ * An address of a shared account is keyed by its own name, so two people under
+ * one id stay two rows and neither is credited with the other's commits.
+ */
+func count_by_identity(history: History, accounts: Accounts): KeyList:
+    keys := KeyList {}
+    each email in history.address_order:
+        key := identity_key(email, history, accounts)
+        if not keys.counts.Has(key):
+            keys.order.Push(str.Clone(key))
+        end
+        keys.counts.Put(key, keys.counts.GetOr(key, 0) + history.per_address.GetOr(email, 0))
+
+        if history.names_per_address.Has(email):
+            per_name := history.names_per_address.Get(email)
+            each name, count in per_name:
+                keys.names.AddCount(key, name, count)
+            end
+        end
+    end
+    ret keys
+end
+
+/* The identity key of one address. */
+func identity_key(email: str, history: History, accounts: Accounts): str:
+    account := accounts.Account(email)
+    if account != "" and history.shared_accounts.Has(account) and history.names_per_address.Has(email):
+        return_name := most_used_name_in(history.names_per_address.Get(email))
+        ret "github:" + account + ":" + name_key_of(return_name)
+    end
+    ret accounts.Key(email)
+end
+
+/*
+ * One row per person.
+ *
+ * The account key settles who is who wherever the cache knows the address. An
+ * address nobody could identify keeps its own key and joins a row only when the
+ * name is the same -- with the guard in can_merge: two identities both mapped to
+ * different accounts are two people and never join.
+ */
+func build_rows(
+    keys: KeyList, accounts: Accounts, include_bots: bool
+): Vector<Author>:
+    name_of := HashMap {} as HashMap<str, str>
+    each key in keys.order:
+        display_name := display_of(key, accounts, keys.names)
+        if include_bots or not is_bot(display_name):
+            name_of.Put(key, display_name)
+        end
+    end
+
+    owner := HashMap {} as HashMap<str, str>
+    merged := HashMap {} as HashMap<str, str>
+    mut authors := Vector {} as Vector<Author>
+
+    each key in keys.order:
+        if not name_of.Has(key):
+            continue
+        end
+        display_name := name_of.Get(key)
+        folded := name_key_of(display_name)
+
+        if owner.Has(folded) and may_join(owner.Get(folded), key, display_name):
+            target := merged.GetOr(owner.Get(folded), owner.Get(folded))
+            replace_author(authors, target, keys.counts.GetOr(key, 0))
+            merged.Put(key, str.Clone(target))
+            continue
+        end
+
+        owner.Put(folded, str.Clone(key))
+        authors.Push(Author {
+            email = str.Clone(key), name = display_name, commits = keys.counts.GetOr(key, 0)
+        })
+    end
+
+    name_of.Free()
+    owner.Free()
+    merged.Free()
+    ret authors
+end
+
+/*
+ * Whether a row may absorb another identity of the same name.
+ *
+ * Two mapped identities with different accounts are two people. A bot under one
+ * name is one row even when GitHub gave it more than one account id: it is a
+ * service writing under a fixed name, not a person who could have been two.
+ */
+func may_join(holder: str, key: str, display_name: str): bool:
+    ret can_merge(holder, key) or is_bot(display_name)
 end
 
 /* The name with the most commits in one address's name counts. */
@@ -1043,16 +1108,12 @@ func names_share_nothing(a: str, b: str): bool:
         ret false
     end
     /*
-     * A shared word is not a shared name. "Pedram Lotfi" and "Mohammad Lotfi
-     * Akbarabadi" share a surname and are two people; "Dadmehr" and "Dadmehr
-     * Emami" share everything and are one. What tells them apart is the FIRST
-     * word -- the given name -- so that is what has to agree.
-     */
-    /*
-     * The given name decides, and a username built on it counts: `Vignesh
-     * Suresh Kumar` and `VigneshSK17` are one man who signed with his handle
-     * once. Equal given names, or one a prefix of the other, is one person;
-     * `Pedram` against `Mohammad` is two.
+     * The given name decides, and a username built on it counts. "Dadmehr" and
+     * "Dadmehr Emami" are one man; so are "Vignesh Suresh Kumar" and
+     * "VigneshSK17", a man who signed with his handle once. But "Pedram Lotfi"
+     * and "Mohammad Lotfi Akbarabadi" share only a surname and are two people,
+     * so an equal given name -- or one a prefix of the other -- is what makes a
+     * pair one person. Four letters is the floor: "max" and "ali" prove nothing.
      */
     fx := first_word(x)
     fy := first_word(y)
@@ -1165,7 +1226,7 @@ end
  * addresses are the same person: the identity file answers that for the ones it
  * knows, and address_owner below answers it for a typo of one it knows.
  */
-func read_address_rows(repositories: Vector<str>): Vector<AddressRow> throw:
+func collect_addresses(repositories: Vector<str>): Vector<Address> throw:
     counts := HashMap {} as HashMap<str, int>
     names := HashMap {} as HashMap<str, str>
     order := Vector {} as Vector<str>
@@ -1184,9 +1245,9 @@ func read_address_rows(repositories: Vector<str>): Vector<AddressRow> throw:
         used.Free()
     end
 
-    rows := Vector {} as Vector<AddressRow>
+    rows := Vector {} as Vector<Address>
     each email in order:
-        rows.Push(AddressRow {
+        rows.Push(Address {
             email = str.Clone(email),
             name = names.GetOr(email, ""),
             commits = counts.GetOr(email, 0)
@@ -1199,7 +1260,7 @@ func read_address_rows(repositories: Vector<str>): Vector<AddressRow> throw:
 
     sort.StableSortBy(
         rows,
-        (a: AddressRow, b: AddressRow):
+        (a: Address, b: Address):
         if a.commits != b.commits:
         ret a.commits > b.commits
         end
@@ -1240,12 +1301,10 @@ end
 /*
  * Whether two addresses differ by one slip of the hand.
  *
- * This is the transposition rule a spell checker uses: one character inserted,
- * removed, replaced or swapped with its neighbour. It is deliberately narrow.
- * `garfoxteam@gamil.com` is one swap away from `garfoxteam@gmail.com` and is
- * that address with a typo; `gmail.com` and `gmx.de` are far apart and stay
- * apart. Two different people are far more than one keystroke apart, and a name
- * is never consulted -- a typo is proved by the addresses themselves.
+ * The transposition rule a spell checker uses: one character inserted, removed,
+ * replaced, or swapped with its neighbour. Deliberately narrow -- `gmail.com`
+ * and `gmx.de` are far apart, and two different people are far more than one
+ * keystroke apart. No name is consulted: a typo is proved by the addresses.
  */
 func one_slip_apart(a: str, b: str): bool:
     if a == b:
@@ -1256,49 +1315,57 @@ func one_slip_apart(a: str, b: str): bool:
     if la > lb + 1 or lb > la + 1:
         ret false
     end
-
     if la == lb:
-        // One replacement, or one swap of two neighbours.
-        mut first := -1
-        repeat la in i:
-            if a[i] != b[i]:
-                first = i
-                break
-            end
-        end
-        if first < 0:
-            ret false
-        end
-        mut same_after := true
-        repeat la - first - 1 in k:
-            at := first + 1 + k
-            if a[at] != b[at]:
-                same_after = false
-            end
-        end
-        if same_after:
-            ret true
-        end
-        // Allow exactly one neighbour swap and nothing else after it.
-        if first + 1 < la and a[first] == b[first + 1] and a[first + 1] == b[first]:
-            repeat la - first - 2 in k:
-                at := first + 2 + k
-                if a[at] != b[at]:
-                    ret false
-                end
-            end
-            ret true
-        end
-        ret false
+        ret one_edit_apart(a, b)
     end
-
-    // One insertion or one removal: the longer one is the shorter plus a letter.
     mut shorter := a
     mut longer := b
     if la > lb:
         shorter = b
         longer = a
     end
+    ret one_letter_missing(shorter, longer)
+end
+
+/* Same length: one replacement, or one swap of two neighbours. */
+func one_edit_apart(a: str, b: str): bool:
+    first := first_difference(a, b)
+    if first < 0:
+        ret false
+    end
+    if nothing_differs_after(a, b, first + 1):
+        ret true
+    end
+    // A neighbour swap moves exactly two characters, and nothing after them.
+    if first + 1 < a.Len() and a[first] == b[first + 1] and a[first + 1] == b[first]:
+        ret nothing_differs_after(a, b, first + 2)
+    end
+    ret false
+end
+
+/* The first position where two strings differ, or -1. */
+func first_difference(a: str, b: str): int:
+    repeat a.Len() in i:
+        if a[i] != b[i]:
+            ret i
+        end
+    end
+    ret -1
+end
+
+/* Whether a and b agree from "from" to the end. */
+func nothing_differs_after(a: str, b: str, from: int): bool:
+    repeat a.Len() - from in k:
+        at := from + k
+        if a[at] != b[at]:
+            ret false
+        end
+    end
+    ret true
+end
+
+/* Whether "longer" is "shorter" with exactly one character inserted. */
+func one_letter_missing(shorter: str, longer: str): bool:
     mut i := 0
     mut skipped := false
     repeat longer.Len() in j:
@@ -1357,11 +1424,8 @@ func address_owner(address: str, commit_name: str, file: Accounts): str:
 
         same_local := local == other_local
         domain_typo := same_local and domain != "" and one_slip_apart(domain, other_domain)
-        local_typo := domain == other_domain and domain != "" and one_slip_apart(
-            local, other_local
-        ) and commit_name != "" and str.CompareFold(
-            commit_name, other_name
-        ) == 0
+        local_typo := domain == other_domain and domain != "" and one_slip_apart(local, other_local) and
+            commit_name != "" and str.CompareFold(commit_name, other_name) == 0
         if not domain_typo and not local_typo:
             continue
         end
@@ -1380,22 +1444,21 @@ end
  * Say which addresses were read as typos of another, and under which account.
  * Printed, never silent: a merge that happened by rule must be visible.
  */
-func report_typos(rows: Vector<AddressRow>, file: Accounts):
+func report_typos(rows: Vector<Address>, file: Accounts):
     each row in rows:
         if file.Account(row.email) != "":
             continue
         end
         owner := address_owner(row.email, row.name, file)
         if owner != "":
-            println "  typo: " + row.email + " -> account " + owner + " (" + str.FromInt(
-                row.commits as i64
-            ) + " commit(s))"
+            println "  typo: " + row.email + " -> account " + owner + " (" +
+                str.FromInt(row.commits as i64) + " commit(s))"
         end
     end
 end
 
 /* Write the address table: address, commits, account, name. */
-func write_addresses(rows: Vector<AddressRow>, file: Accounts, output: str) throw:
+func write_addresses(rows: Vector<Address>, file: Accounts, output: str) throw:
     mut table := str.NewBuilder()
     defer str.BufFree(table)
 
@@ -1423,16 +1486,11 @@ func write_addresses(rows: Vector<AddressRow>, file: Accounts, output: str) thro
         str.BufAppend(table, "\n")
     end
 
-    written := fs.WriteText(output, str.BufStr(table))
-    if written < 0:
-        throw "Could not write " + output
-    end
+    try write_atomic(output, str.BufStr(table))
     println ""
-    println "Wrote " + output + " (" + str.FromInt(
-        rows.Len() as i64
-    ) + " addresses, " + str.FromInt(
-        known as i64
-    ) + " in the identity file, " + str.FromInt(typos as i64) + " read as a typo)"
+    println "Wrote " + output + " (" + str.FromInt(rows.Len() as i64) + " addresses, " +
+        str.FromInt(known as i64) + " in the identity file, " + str.FromInt(typos as i64) +
+        " read as a typo)"
 end
 
 /* The name used most often at an identity. */
@@ -1465,26 +1523,53 @@ func write_authors(sorted_authors: Vector<Author>, output: str) throw:
         str.BufAppend(file, "\n")
         total += author.commits
     end
-    written := fs.WriteText(output, str.BufStr(file))
-    if written < 0:
-        throw "Could not write " + output
-    end
+    try write_atomic(output, str.BufStr(file))
     println ""
     println "Generated: " + output
     println "Total authors: " + str.FromInt(sorted_authors.Len() as i64)
     println "Total commits: " + str.FromInt(total as i64)
 end
 
+/*
+ * Write a whole file, or leave the old one untouched.
+ *
+ * A half-written AUTHORS is worse than none: it looks like a result. The text
+ * goes to a temporary name beside the target and is moved over it, which is one
+ * atomic step on both Unix and Windows.
+ */
+func write_atomic(path: str, text: str) throw:
+    temp := path + ".tmp"
+    written := fs.WriteText(temp, text)
+    if written < 0:
+        throw "Could not write " + temp
+    end
+    moved := os.Move(temp, path)
+    if moved != 0:
+        os.Remove(temp)
+        throw "Could not move " + temp + " to " + path
+    end
+end
+
 /* Find Git repositories recursively. */
 func find_repositories(directory: str): Vector<str>:
     repositories := Vector {} as Vector<str>
     pending := Vector {} as Vector<str>
-    pending.Push(
-        str.Clone(directory)
-    )
+    /*
+     * Every directory is looked at once. A symlink that points at one of its
+     * own parents makes the search infinite otherwise, and a repository under
+     * two names is still one repository.
+     */
+    visited := HashMap {} as HashMap<str, bool>
+    defer visited.Free()
+    pending.Push(str.Clone(directory))
 
     until pending.Len() > 0:
         current := pending.Pop()
+        if visited.Has(current):
+            continue
+        end
+        visited.Put(str.Clone(current), true)
+
         if os.Exists(filepath.Join(current, ".git")):
             repositories.Push(current)
         else:
@@ -1544,10 +1629,6 @@ func first_line(text: str): str:
     ret str.Trim(str.Substr(text, 0, pos))
 end
 
-func unrecognized(arg: str): int:
-    printerrln "Error: unrecognized arguments: " + arg
-    ret 2
-end
 
 func cut(s: str, from: int): str:
     ret str.Substr(s, from, s.Len() - from)
