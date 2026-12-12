@@ -16,12 +16,9 @@ jobs:
     with:
       paths: |
         website/*
-<<<<<<< Updated upstream
-=======
         AUTHORS
         .github-accounts
         compiler/*
->>>>>>> Stashed changes
         tools/salam/check-*.salam
         tools/seo/check-site.salam
         VERSION
